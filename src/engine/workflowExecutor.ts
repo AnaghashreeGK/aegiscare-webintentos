@@ -1,33 +1,101 @@
-﻿import { MOCK_POLICIES, MOCK_RECORDS, MOCK_SLOTS } from '@/data/mockClinicalData';
+import { applyActionToPortalState } from '@/kernel/actionReducer';
+import { CAPABILITY_GRAPH } from '@/kernel/capabilityRegistry';
+import { computeStateHash, getStateDiffSummary } from '@/kernel/stateVerifier';
 import { useIntentStore } from '@/store/useIntentStore';
-import { PortalStateSnapshot, WorkflowStep } from '@/types/intent';
+import {
+  DryRunPreviewItem,
+  PortalStateSnapshot,
+  RecoverySuggestion,
+  UserRole,
+  WorkflowStep,
+} from '@/types/intent';
 
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
-function computeStateHash(state: PortalStateSnapshot): string {
-  const str = JSON.stringify(state);
-  let hash = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return '0x' + (hash >>> 0).toString(16).padStart(8, '0').toUpperCase();
-}
+/**
+ * Simulates the entire DAG against cloned portal state without mutating UI/DB,
+ * producing exact predicted key diffs and RBAC/approval readiness for Dry-Run mode.
+ */
+export function computeDryRunPreview(
+  steps: WorkflowStep[],
+  initialPortal: PortalStateSnapshot,
+  role: UserRole
+): DryRunPreviewItem[] {
+  let simulated = structuredClone(initialPortal);
+  const items: DryRunPreviewItem[] = [];
 
-function getChangedKeys(before: PortalStateSnapshot, after: PortalStateSnapshot): string[] {
-  const keys = Object.keys(before) as Array<keyof PortalStateSnapshot>;
-  return keys.filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+  for (const step of steps) {
+    const spec = CAPABILITY_GRAPH[step.type];
+    const permitted = spec ? spec.allowedRoles.includes(role) : true;
+    const wouldSkip = step.status === 'SKIPPED_OPTIMIZED';
+
+    if (wouldSkip || !permitted || step.type === 'REQUEST_CLARIFICATION') {
+      items.push({
+        stepId: step.id,
+        label: step.label,
+        type: step.type,
+        permitted,
+        requiresApproval: step.requiresApproval,
+        wouldSkip,
+        predictedChanges: wouldSkip
+          ? ['Skipped (precondition already satisfied in live state)']
+          : !permitted
+          ? [`Blocked: role '${role}' lacks authority`]
+          : ['Pauses for user clarification'],
+      });
+      continue;
+    }
+
+    const next = applyActionToPortalState(step, simulated, role);
+    const { changedKeys, changes } = getStateDiffSummary(simulated, next);
+    const predictedChanges = changedKeys.map((k) => {
+      const val = changes[k]?.after;
+      const preview = JSON.stringify(val);
+      return `${k} → ${preview.length > 75 ? preview.slice(0, 72) + '...' : preview}`;
+    });
+
+    items.push({
+      stepId: step.id,
+      label: step.label,
+      type: step.type,
+      permitted,
+      requiresApproval: step.requiresApproval,
+      wouldSkip: false,
+      predictedChanges: predictedChanges.length ? predictedChanges : ['No state mutation'],
+    });
+    simulated = next;
+  }
+
+  return items;
 }
 
 export async function executeWorkflowFrom(startIndex = 0, bypassApprovalForStepId?: string) {
   const store = useIntentStore.getState();
   store.setIsExecuting(true);
+  store.setRecoverySuggestion(null);
 
   const steps = useIntentStore.getState().workflow;
 
   for (let i = startIndex; i < steps.length; i++) {
     const step = useIntentStore.getState().workflow[i];
     if (!step) break;
+
+    if (step.status === 'SKIPPED_OPTIMIZED') {
+      useIntentStore.getState().saveSnapshot(step.id);
+      await useIntentStore.getState().addAuditLog({
+        stepId: step.id,
+        actionType: step.type,
+        actorRole: useIntentStore.getState().role,
+        status: 'SKIPPED_OPTIMIZED',
+        summary: `${step.label} — Precondition satisfied; shortest-path planner skipped redundant call`,
+        stateDiff: {
+          beforeHash: computeStateHash(useIntentStore.getState().portal),
+          afterHash: computeStateHash(useIntentStore.getState().portal),
+          changedKeys: [],
+        },
+      });
+      continue;
+    }
 
     const currentRole = useIntentStore.getState().role;
     const chaosMode = useIntentStore.getState().chaosMode;
@@ -36,10 +104,14 @@ export async function executeWorkflowFrom(startIndex = 0, bypassApprovalForStepI
     useIntentStore.getState().setSelectedInspectStepId(step.id);
     useIntentStore
       .getState()
-      .setActiveFocusComponent(step.targetComponentId, `[${step.id}] Targeting #${step.targetComponentId}: ${step.label}`);
+      .setActiveFocusComponent(
+        step.targetComponentId,
+        `[${step.id}] Dispatching ${step.type} → #${step.targetComponentId}`
+      );
     useIntentStore.getState().updateStepStatus(step.id, 'RUNNING');
-    await sleep(600);
+    await sleep(420);
 
+    // 1. Ambiguity Check
     if (step.type === 'REQUEST_CLARIFICATION') {
       useIntentStore.getState().updateStepStatus(step.id, 'AWAITING_CLARIFICATION');
       useIntentStore.getState().setPendingClarificationStepId(step.id);
@@ -47,11 +119,12 @@ export async function executeWorkflowFrom(startIndex = 0, bypassApprovalForStepI
       return;
     }
 
+    // 2. Client-side Pre-Check + Server RBAC Gate
     if (!step.allowedRoles.includes(currentRole)) {
       const msg = `RBAC Policy Violation: Role '${currentRole}' lacks write/PHI authority for ${step.type}.`;
       const hash = computeStateHash(useIntentStore.getState().portal);
       useIntentStore.getState().updateStepStatus(step.id, 'BLOCKED_PERMISSION', msg);
-      useIntentStore.getState().addAuditLog({
+      await useIntentStore.getState().addAuditLog({
         stepId: step.id,
         actionType: step.type,
         actorRole: currentRole,
@@ -64,146 +137,171 @@ export async function executeWorkflowFrom(startIndex = 0, bypassApprovalForStepI
       return;
     }
 
+    // 3. Human-in-the-Loop Guardian PIN Approval Gate
     if (step.requiresApproval && bypassApprovalForStepId !== step.id) {
       useIntentStore.getState().updateStepStatus(step.id, 'AWAITING_APPROVAL');
       useIntentStore.getState().setPendingApprovalStepId(step.id);
       useIntentStore.getState().setIsExecuting(false);
       useIntentStore
         .getState()
-        .setActiveFocusComponent(step.targetComponentId, `Paused at ${step.id}: Awaiting Guardian PIN Authorization`);
+        .setActiveFocusComponent(
+          step.targetComponentId,
+          `Paused at ${step.id}: Awaiting Guardian PIN Authorization`
+        );
       return;
     }
 
-    if (chaosMode && step.type === 'COMMIT_APPOINTMENT_BOOKING') {
-      const err = 'Simulated 503 Upstream Hospital HIS Timeout — Transaction aborted safely.';
-      const hash = computeStateHash(useIntentStore.getState().portal);
-      useIntentStore.getState().updateStepStatus(step.id, 'FAILED', err);
-      useIntentStore.getState().addAuditLog({
-        stepId: step.id,
-        actionType: step.type,
-        actorRole: currentRole,
-        status: 'FAILED',
-        summary: err,
-        stateDiff: { beforeHash: hash, afterHash: hash, changedKeys: [] },
-      });
-      useIntentStore.getState().setIsExecuting(false);
-      useIntentStore.getState().setActiveFocusComponent(null, `Fault isolated at ${step.id}`);
-      return;
-    }
-
+    // 4. Execute via Server Action API (/api/actions/execute)
     const beforePortal = structuredClone(useIntentStore.getState().portal);
     const beforeHash = computeStateHash(beforePortal);
 
-    applyStepMutation(step);
-    await sleep(450);
+    try {
+      const res = await fetch('/api/actions/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          step,
+          portalState: beforePortal,
+          role: currentRole,
+          chaosMode,
+        }),
+      });
 
-    const afterPortal = useIntentStore.getState().portal;
-    const afterHash = computeStateHash(afterPortal);
-    const changedKeys = getChangedKeys(beforePortal, afterPortal);
+      const data = await res.json();
 
-    useIntentStore.getState().updateStepStatus(step.id, 'VERIFIED');
-    useIntentStore.getState().addAuditLog({
-      stepId: step.id,
-      actionType: step.type,
-      actorRole: currentRole,
-      status: 'VERIFIED',
-      summary: `${step.label} — Post-condition verified (${changedKeys.join(', ') || 'state synced'})`,
-      stateDiff: { beforeHash, afterHash, changedKeys },
-    });
+      if (!res.ok || !data.ok) {
+        const errMsg: string = data.error || `Action ${step.type} failed (${res.status})`;
+        useIntentStore.getState().updateStepStatus(step.id, 'FAILED', errMsg);
+        await useIntentStore.getState().addAuditLog({
+          stepId: step.id,
+          actionType: step.type,
+          actorRole: currentRole,
+          status: 'FAILED',
+          summary: errMsg,
+          stateDiff: { beforeHash, afterHash: beforeHash, changedKeys: [] },
+        });
+
+        // Saga Compensation Rollback: automatically release any STAGED hold from earlier in this workflow
+        const rolledBackIds: string[] = [];
+        const stagedStep = useIntentStore
+          .getState()
+          .workflow.slice(0, i)
+          .reverse()
+          .find((s) => s.type === 'STAGE_APPOINTMENT_BOOKING' && s.status === 'VERIFIED');
+
+        if (stagedStep && useIntentStore.getState().snapshots[stagedStep.id]) {
+          await useIntentStore
+            .getState()
+            .rollbackToStep(
+              stagedStep.id,
+              `Saga Compensation: Auto-released provisional slot hold (${stagedStep.id}) after ${step.id} 503 failure`
+            );
+          useIntentStore.getState().updateStepStatus(step.id, 'FAILED', errMsg);
+          rolledBackIds.push(stagedStep.id);
+        }
+
+        if (Array.isArray(data.recoveryOptions)) {
+          useIntentStore.getState().setRecoverySuggestion({
+            failedStepId: step.id,
+            reason: errMsg,
+            rolledBackStepIds: rolledBackIds,
+            options: data.recoveryOptions,
+          });
+        }
+
+        useIntentStore.getState().setIsExecuting(false);
+        useIntentStore
+          .getState()
+          .setActiveFocusComponent(null, `Fault isolated & compensated at ${step.id}`);
+        return;
+      }
+
+      const nextPortal = data.nextPortalState as PortalStateSnapshot;
+      useIntentStore.getState().setPortalState(nextPortal);
+      await sleep(320);
+
+      const afterHash = computeStateHash(nextPortal);
+      const { changedKeys, changes } = getStateDiffSummary(beforePortal, nextPortal);
+
+      useIntentStore
+        .getState()
+        .updateStepStatus(step.id, 'VERIFIED', undefined, data.verification);
+
+      await useIntentStore.getState().addAuditLog({
+        stepId: step.id,
+        actionType: step.type,
+        actorRole: currentRole,
+        status: 'VERIFIED',
+        summary: `${step.label} — ${data.verification?.details || 'Verified'} [${data.persistedTo || 'STATE'}]`,
+        stateDiff: { beforeHash, afterHash, changedKeys, changes },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error calling action executor';
+      useIntentStore.getState().updateStepStatus(step.id, 'FAILED', msg);
+      useIntentStore.getState().setIsExecuting(false);
+      return;
+    }
   }
 
-  useIntentStore.getState().setActiveFocusComponent(null, 'All workflow post-conditions verified.');
+  useIntentStore
+    .getState()
+    .setActiveFocusComponent(null, 'All workflow post-conditions verified & SHA-256 ledger sealed.');
   useIntentStore.getState().setIsExecuting(false);
 }
 
-function applyStepMutation(step: WorkflowStep) {
-  const { mutatePortal } = useIntentStore.getState();
+export async function executeRecoveryOption(
+  option: RecoverySuggestion['options'][number],
+  compileAndRunFn: (prompt: string) => Promise<void>
+) {
+  const store = useIntentStore.getState();
+  store.setRecoverySuggestion(null);
 
-  switch (step.type) {
-    case 'NAVIGATE_VIEW': {
-      const view = (step.params.view as 'POLICY' | 'SLOTS' | 'VAULT' | 'AUDIT') || 'POLICY';
-      mutatePortal((p) => ({ ...p, activeView: view }));
-      break;
+  if (option.action === 'RETRY_WITHOUT_CHAOS') {
+    if (store.chaosMode) {
+      store.toggleChaosMode();
     }
-    case 'VERIFY_POLICY_COVERAGE': {
-      const policy = MOCK_POLICIES[0];
-      const procKey = (step.params.procedure || 'angioplasty').toLowerCase();
-      const hospital = step.params.hospital || 'Apollo Hospital Bannerghatta';
-      const rule = policy.coveredProcedures[procKey] || {
-        covered: true,
-        copayPercent: 10,
-        preAuthRequired: true,
-      };
-      mutatePortal((p) => ({
-        ...p,
-        activeView: 'POLICY',
-        coverageResult: {
-          procedure: procKey.replace('_', ' ').toUpperCase(),
-          hospital,
-          covered: rule.covered && policy.networkHospitals.includes(hospital),
-          copayPercent: rule.copayPercent,
-          preAuthRequired: rule.preAuthRequired,
-        },
-      }));
-      break;
+    const workflow = useIntentStore.getState().workflow;
+    const firstNonVerifiedIdx = workflow.findIndex(
+      (s) => s.status !== 'VERIFIED' && s.status !== 'SKIPPED_OPTIMIZED'
+    );
+    if (firstNonVerifiedIdx !== -1) {
+      const targetStep = workflow[firstNonVerifiedIdx];
+      await executeWorkflowFrom(firstNonVerifiedIdx, targetStep.id);
     }
-    case 'SEARCH_SPECIALIST_SLOTS': {
-      const specialty = step.params.specialty || 'Cardiology';
-      const hospital = step.params.hospital || 'Apollo Hospital Bannerghatta';
-      const match =
-        MOCK_SLOTS.find(
-          (s) =>
-            s.specialty.toLowerCase().includes(specialty.toLowerCase()) &&
-            s.hospital.toLowerCase().includes(hospital.toLowerCase())
-        ) ||
-        MOCK_SLOTS.find((s) => s.hospital.toLowerCase().includes(hospital.toLowerCase())) ||
-        MOCK_SLOTS[0];
-
-      mutatePortal((p) => ({
-        ...p,
-        activeView: 'SLOTS',
-        specialtyFilter: specialty,
-        hospitalFilter: hospital,
-        selectedSlotId: match.id,
-      }));
-      break;
-    }
-    case 'STAGE_APPOINTMENT_BOOKING': {
-      const slotId = useIntentStore.getState().portal.selectedSlotId || 'SLOT-101';
-      const slot = MOCK_SLOTS.find((s) => s.id === slotId) || MOCK_SLOTS[0];
-      mutatePortal((p) => ({
-        ...p,
-        activeView: 'SLOTS',
-        bookedAppointments: [
-          ...p.bookedAppointments.filter((a) => a.id !== slot.id),
-          {
-            id: slot.id,
-            doctor: slot.doctor,
-            hospital: slot.hospital,
-            time: slot.time,
-            status: 'STAGED',
-          },
-        ],
-      }));
-      break;
-    }
-    case 'COMMIT_APPOINTMENT_BOOKING': {
-      mutatePortal((p) => ({
-        ...p,
-        bookedAppointments: p.bookedAppointments.map((a) => ({
-          ...a,
-          status: 'CONFIRMED',
-        })),
-      }));
-      break;
-    }
-    case 'EXPORT_MEDICAL_RECORDS': {
-      mutatePortal((p) => ({
-        ...p,
-        activeView: 'VAULT',
-        exportedRecordIds: MOCK_RECORDS.map((r) => r.id),
-      }));
-      break;
-    }
+    return;
   }
+
+  if (option.action === 'REROUTE_HOSPITAL' && option.targetHospital) {
+    if (store.chaosMode) {
+      store.toggleChaosMode();
+    }
+    const reroutePrompt = `Verify coverage, search Cardiology slot, stage appointment, and commit booking confirmation at ${option.targetHospital} and export ECG records`;
+    await compileAndRunFn(reroutePrompt);
+  }
+}
+
+export async function runCompiledMacro(macroId: string): Promise<string | null> {
+  const store = useIntentStore.getState();
+  const macro = store.compiledMacros.find((m) => m.id === macroId);
+  if (!macro || store.isExecuting) return null;
+
+  const t0 = performance.now();
+  const clonedSteps: WorkflowStep[] = macro.steps.map((s) => ({
+    ...s,
+    status: 'PENDING',
+    errorMessage: undefined,
+    verificationResult: undefined,
+  }));
+  store.incrementMacroRun(macro.id);
+  const totalClicks = clonedSteps.reduce((acc, s) => acc + (s.estimatedManualClicks || 2), 0);
+  store.setCompilerTelemetry({
+    source: 'ZERO_LLM_MACRO',
+    latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+    prompt: macro.prompt,
+    clicksSaved: totalClicks,
+    optimizedSkipped: 0,
+  });
+  store.setWorkflow(clonedSteps);
+  await executeWorkflowFrom(0);
+  return macro.prompt;
 }
