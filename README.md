@@ -1,4 +1,5 @@
 # AegisCare WebIntentOS (`SNH-WD-05`)
+**Live Demo:** https://aegiscare-webintentos.vercel.app
 
 **Intent-Native Clinical & Insurance Operating Layer** built for **SNH 26 | SpectoV National Hackathon (Track 03: Web Development)**.
 
@@ -50,4 +51,4 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+Open http://localhost:3000.
